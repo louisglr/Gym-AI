@@ -29,6 +29,7 @@ import {
   type FlipAnalysis,
 } from "@/lib/pose-detection";
 import { extractFramesWithMotion, type FrameInfo } from "@/lib/motion-detection";
+import { segmentSkills, type SkillSegment } from "@/lib/skill-segmentation";
 
 export const Route = createFileRoute("/")({
   head: () => ({
@@ -143,7 +144,7 @@ function Index() {
     try {
       setStage("Extracting frames with motion detection...");
       setProgress(10);
-      const frames = await extractFramesWithMotion(source, 28);
+      const frames = await extractFramesWithMotion(source, 32);
 
       setStage("Detecting body poses and analyzing flips...");
       setProgress(30);
@@ -163,18 +164,35 @@ function Index() {
       setStage("Analyzing with GPT-4o Vision AI...");
       setProgress(75);
 
-      const poseData = framesWithPose.map((f) => ({
+      const poseData = framesWithPose.map((f, i) => ({
+        frameIndex: i + 1,
         hasPose: f.poseData !== null,
         flipAnalysis: f.poseData ? f.flipAnalysis : undefined,
         timestamp: f.timestamp,
       }));
+
+      // Segment frames into individual skills (takeoff → landing).
+      // Chains produce multiple segments.
+      const skillSegments: SkillSegment[] = segmentSkills(
+        framesWithPose.map((f, i) => ({
+          frameIndex: i + 1,
+          timestamp: f.timestamp,
+          hasPose: f.poseData !== null,
+          flip: f.flipAnalysis,
+        }))
+      );
 
       const response = await fetch("/api/detect-gymnastics", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           frames: framesWithPose.map((f) => f.dataUrl),
-          poseData,
+          poseData: poseData.map((p) => ({
+            hasPose: p.hasPose,
+            flipAnalysis: p.flipAnalysis,
+            timestamp: p.timestamp,
+          })),
+          skillSegments,
         }),
       });
 
@@ -419,6 +437,11 @@ function Index() {
                     >
                       Detected Skills
                     </h2>
+                    {verdict.tricks.length > 1 && (
+                      <Badge variant="secondary" data-testid="chain-badge">
+                        Chain of {verdict.tricks.length}
+                      </Badge>
+                    )}
                   </div>
                   <Button
                     variant="outline"
@@ -469,12 +492,18 @@ function Index() {
                           <Badge variant="outline" className="text-xs">
                             {trick.trickType}
                           </Badge>
-                          {trick.rotationDegrees && (
+                          {trick.rotationDegrees ? (
                             <Badge variant="outline" className="text-xs">
                               <RotateCcw className="mr-1 h-3 w-3" />
-                              {trick.rotationDegrees}°
+                              {trick.rotationDegrees}° flip
                             </Badge>
-                          )}
+                          ) : null}
+                          {trick.twistDegrees && trick.twistDegrees >= 180 ? (
+                            <Badge variant="outline" className="text-xs">
+                              <Sparkles className="mr-1 h-3 w-3" />
+                              {trick.twistDegrees}° twist
+                            </Badge>
+                          ) : null}
                           <Badge variant="secondary" className="text-xs">
                             {(trick.confidence * 100).toFixed(0)}% confidence
                           </Badge>

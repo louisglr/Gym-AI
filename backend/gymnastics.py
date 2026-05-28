@@ -21,6 +21,10 @@ class FlipAnalysis(BaseModel):
     rotationSpeed: float
     confidence: float
     phase: str  # "takeoff" | "rotation" | "landing" | "none"
+    signedBodyAngle: Optional[float] = None
+    shoulderWidth: Optional[float] = None
+    feetAboveHips: Optional[bool] = None
+    feetAboveShoulders: Optional[bool] = None
 
 
 class PoseFrameData(BaseModel):
@@ -29,9 +33,30 @@ class PoseFrameData(BaseModel):
     timestamp: float
 
 
+class SkillSegmentInput(BaseModel):
+    startFrame: int
+    endFrame: int
+    peakFrame: int
+    startTime: float
+    endTime: float
+    durationSec: float
+    totalRotationDeg: float
+    signedRotationDeg: float
+    somersaultCount: float
+    direction: str  # "back" | "front" | "side" | "unknown"
+    maxBodyAngle: float
+    estimatedTwists: float
+    hasInversion: bool
+    shape: str  # "tuck" | "pike" | "layout" | "unknown"
+    frameIndices: List[int]
+    poseConfidence: float
+    estimatedName: str
+
+
 class DetectRequest(BaseModel):
     frames: List[str]  # data URLs (data:image/jpeg;base64,...)
     poseData: Optional[List[PoseFrameData]] = None
+    skillSegments: Optional[List[SkillSegmentInput]] = None
 
 
 class TrickDetection(BaseModel):
@@ -41,6 +66,7 @@ class TrickDetection(BaseModel):
     frameIndices: List[int] = []
     trickType: str = "unknown"
     rotationDegrees: Optional[float] = None
+    twistDegrees: Optional[float] = None
     difficulty: Optional[str] = None
 
 
@@ -64,48 +90,64 @@ class EnhancedVerdict(BaseModel):
     frameBreakdown: List[FrameBreakdown] = []
 
 
-SYSTEM_PROMPT_TEMPLATE = """You are an elite gymnastics and acrobatics analyst with expertise in biomechanics. You will analyze video frames in strict chronological order along with pose detection data.
+SYSTEM_PROMPT_TEMPLATE = """You are an elite gymnastics and acrobatics analyst. You will analyze video frames in strict chronological order along with PRE-COMPUTED pose-based skill segments.
 
 POSE DETECTION CONTEXT:
 {pose_summary}
 
-Frames with detected rotation phases: {flip_frames}
+PRE-SEGMENTED SKILLS (each segment = ONE skill, takeoff → landing):
+{skill_segments_block}
 
-CRITICAL ANALYSIS RULES:
+==========
+CRITICAL OUTPUT RULES — READ CAREFULLY
+==========
 
-1. Flip/Trick Detection Priority:
-   - Tricks occur in ~0.4-1.2 seconds (1-4 frames out of 28)
-   - A trick IS PRESENT if ANY frame shows:
-     * Clear body inversion (head below hips)
-     * Airborne tucked/piked position with both feet off ground
-     * Body angle > 45 degrees from vertical while airborne
-     * Pose detection marked as "rotation" or "takeoff" phase
-   - Use pose data as PRIMARY evidence - if pose detection found rotation, investigate those frames carefully
+1. **ONE SKILL PER SEGMENT.** Each segment above represents a single skill from takeoff to landing.
+   - A "triple back" is ONE skill performed across multiple frames (e.g., frames 8–14), NOT three separate flips.
+   - Output exactly ONE trick object per pose segment. Do NOT split a segment into multiple flips.
+   - If the segments above show 1 segment with 3.0 somersaults, output ONE trick named "Triple Backflip" (or "Triple Back Tuck"), NOT three "Backflip" entries.
 
-2. Trick Classification Vocabulary:
-   - Backflip/Back Somersault: backward rotation, variants: back tuck, back pike, back layout
-   - Frontflip/Front Somersault: forward rotation, variants: front tuck, front pike, front layout
-   - Aerial/Side Flip: lateral rotation without hands
-   - Cartwheel/Round-off: lateral with hand support
-   - Handspring: forward/back with hand support (front handspring, back handspring)
-   - Twists: Add "full twist", "half twist", "double twist" if spinning on vertical axis
-   - Double/Triple: Multiple rotations (double back, triple front)
-   - Combinations: e.g., "back full" (backflip with full twist)
+2. **CHAINED SKILLS.** Different segments separated by ground contact = separate skills in a chain.
+   - Example: round-off (segment 1) → back handspring (segment 2) → triple back (segment 3) = THREE tricks in the output.
+   - Always preserve chronological order. The first trick in the output array must be the first segment.
 
-3. Frame-by-Frame Evidence:
-   - For EACH detected trick, cite specific frame numbers (1-based) showing the trick
-   - Describe what you see: body position, orientation, airborne status
+3. **NAMING CONVENTIONS** (use precise gymnastics terminology):
+   - Rotation count prefix: Single (omit), Double, Triple, Quadruple
+   - Direction: Back / Front / Side / Aerial (no-hands cartwheel)
+   - Body shape: Tuck / Pike / Layout
+   - Twists: append "with Half Twist", "with Full Twist" (Full = 360° twist), "with Double Full" (720°), "with 1½ Twist", etc.
+   - Examples:
+     • "Backflip" (single back somersault, shape unclear)
+     • "Back Tuck" (single back somersault, tucked)
+     • "Double Back Tuck" (2 back somersaults, tucked)
+     • "Triple Back Tuck" (3 back somersaults, tucked)
+     • "Back Full" (single back layout with full twist)
+     • "Double Back Full-Full" (2 back somersaults, twist in each)
+     • "Front Aerial" (no-hands front cartwheel)
+     • "Round-off" / "Back Handspring" (hands touch the ground)
 
-4. Difficulty Assessment:
-   - Rate each trick: basic, intermediate, advanced, elite
-   - Consider: rotation count, twist count, body position (layout > pike > tuck)
+4. **USE SEGMENT DATA AS THE SOURCE OF TRUTH FOR ROTATION COUNT.**
+   - somersaultCount is computed from cumulative pose rotation. Trust it within ±0.25.
+   - direction tells you back vs front. If "unknown", infer from frames.
+   - estimatedTwists is an approximation — refine using the visual frames.
+   - shape (tuck/pike/layout) is a hint — refine visually.
+   - If somersaultCount = 3.0, the skill IS a triple (not three singles).
 
-5. Gymnastics vs Other Sports:
-   - Gymnastics: artistic, rhythmic, trampoline, tumbling, acrobatic gymnastics, apparatus work
-   - NOT gymnastics: parkour, freerunning, cheerleading stunts, diving, martial arts
-   - Tricking/freestyle: NOT gymnastics but CAN contain gymnastics-like tricks
+5. **DIFFICULTY MAPPING** (use this scale):
+   - basic: single somersault, no twists, with hand support (cartwheel, handspring, round-off)
+   - intermediate: single somersault without hand support (backflip, frontflip, aerial), single half-twist
+   - advanced: double somersault, single full twist, or layout/pike of single
+   - elite: triple+ somersault, double+ twist, combinations of multi-rotation + twist
 
-Return ONLY valid JSON matching this structure:
+6. **GYMNASTICS CLASSIFICATION:**
+   - isGymnastics = true for: artistic gymnastics, trampoline, tumbling, acrobatic gymnastics, floor/beam/bars/vault
+   - false for: parkour, freerunning, cheerleading stunts, diving, martial arts, dance
+   - Tricking/freestyle CAN contain gymnastics-like skills but is NOT gymnastics.
+
+==========
+RETURN STRICT JSON
+==========
+
 {{
   "isGymnastics": boolean,
   "confidence": number (0-1),
@@ -113,17 +155,20 @@ Return ONLY valid JSON matching this structure:
   "hasTrick": boolean,
   "tricks": [
     {{
-      "name": "specific trick name",
+      "name": "precise gymnastics name (e.g. 'Triple Back Tuck')",
       "confidence": number (0-1),
-      "description": "cite frame numbers and what you see",
-      "frameIndices": [1-based frame numbers],
-      "trickType": "flip|somersault|aerial|twist|handspring|combination",
-      "rotationDegrees": number (optional, e.g. 360, 720),
+      "description": "explain what's visible in the cited frames",
+      "frameIndices": [list of 1-based frame numbers FROM THIS SEGMENT ONLY],
+      "trickType": "flip|somersault|aerial|twist|handspring|combination|jump",
+      "rotationDegrees": integer (somersault degrees, e.g. 360, 720, 1080),
+      "twistDegrees": integer (twist degrees, e.g. 0, 180, 360, 720),
       "difficulty": "basic|intermediate|advanced|elite"
     }}
   ],
-  "reasoning": "one sentence summary citing pose detection + visual evidence"
-}}"""
+  "reasoning": "one sentence summary of what you saw"
+}}
+
+If the pose segments above show 0 segments AND no visible inversion in the frames, return hasTrick=false and tricks=[]."""
 
 
 def _strip_data_url(data_url: str) -> str:
@@ -159,28 +204,73 @@ def _build_pose_summary(pose_data: Optional[List[PoseFrameData]]) -> tuple[str, 
     return summary, flip_frames_str
 
 
-def _build_user_text(pose_data: Optional[List[PoseFrameData]], n_frames: int) -> str:
-    """Build the user message text including per-frame pose data."""
+def _build_skill_segments_block(segments: Optional[List[SkillSegmentInput]]) -> str:
+    """Pretty-print pre-computed skill segments for the prompt."""
+    if not segments:
+        return "(no segments detected — frames show no clear airborne/rotation phase)"
+
+    lines = []
+    for i, s in enumerate(segments, start=1):
+        lines.append(
+            f"Segment {i}: frames {s.startFrame}–{s.endFrame} "
+            f"(peak frame {s.peakFrame}, t={s.startTime:.2f}–{s.endTime:.2f}s, "
+            f"duration {s.durationSec:.2f}s)"
+        )
+        lines.append(
+            f"  → somersaultCount = {s.somersaultCount:.2f} "
+            f"(signed rotation {s.signedRotationDeg:.0f}°, |total| {s.totalRotationDeg:.0f}°)"
+        )
+        lines.append(
+            f"  → direction = {s.direction}, max body angle = {s.maxBodyAngle:.0f}°, "
+            f"shape ≈ {s.shape}, estimated twists ≈ {s.estimatedTwists:.1f}"
+        )
+        lines.append(
+            f"  → preliminary name: \"{s.estimatedName}\" "
+            f"(pose confidence {s.poseConfidence:.2f})"
+        )
+    return "\n".join(lines)
+
+
+def _build_user_text(
+    pose_data: Optional[List[PoseFrameData]],
+    segments: Optional[List[SkillSegmentInput]],
+    n_frames: int,
+) -> str:
+    """Build the user message text including per-frame pose data and segment summary."""
     lines = [
         f"Analyze these {n_frames} frames (chronological order) from a video.",
         "",
-        "POSE DETECTION RESULTS:",
+        "PRE-COMPUTED SKILL SEGMENTS (use these as your source of truth):",
     ]
+    if segments:
+        for i, s in enumerate(segments, start=1):
+            lines.append(
+                f"  Segment {i}: frames {s.startFrame}-{s.endFrame}, "
+                f"somersaults={s.somersaultCount:.2f}, direction={s.direction}, "
+                f"twists≈{s.estimatedTwists:.1f}, shape={s.shape}, "
+                f"preliminary='{s.estimatedName}'"
+            )
+    else:
+        lines.append("  (none detected from pose)")
+
+    lines.append("")
+    lines.append("PER-FRAME POSE DATA:")
     if pose_data:
         for i, p in enumerate(pose_data):
             if p.hasPose and p.flipAnalysis:
                 lines.append(
-                    f"Frame {i + 1} ({p.timestamp:.2f}s): Pose detected, "
-                    f"Phase: {p.flipAnalysis.phase}, "
-                    f"Body angle: {int(p.flipAnalysis.bodyAngle)}deg, "
-                    f"Confidence: {int(p.flipAnalysis.confidence * 100)}%"
+                    f"  Frame {i + 1} (t={p.timestamp:.2f}s): "
+                    f"phase={p.flipAnalysis.phase}, "
+                    f"bodyAngle={int(p.flipAnalysis.bodyAngle)}°, "
+                    f"rotSpeed={int(p.flipAnalysis.rotationSpeed)}°/frame"
                 )
             else:
-                lines.append(f"Frame {i + 1} ({p.timestamp:.2f}s): No pose detected")
+                lines.append(f"  Frame {i + 1} (t={p.timestamp:.2f}s): no pose")
+
     lines.append("")
     lines.append(
-        "Classify gymnastics content and identify ALL acrobatic tricks performed. "
-        "Pay special attention to frames with rotation/takeoff phases."
+        "TASK: Return one trick per pose segment. Use somersaultCount to determine rotation count "
+        "(e.g., 3.0 → 'Triple Back', not three 'Backflip's). Refine direction/shape/twists from visuals."
     )
     return "\n".join(lines)
 
@@ -209,24 +299,29 @@ async def detect_gymnastics(req: DetectRequest) -> EnhancedVerdict:
 
     if not req.frames or len(req.frames) == 0:
         raise HTTPException(status_code=400, detail="No frames provided")
-    if len(req.frames) > 40:
-        raise HTTPException(status_code=400, detail="Too many frames (max 40)")
+    if len(req.frames) > 48:
+        raise HTTPException(status_code=400, detail="Too many frames (max 48)")
 
-    pose_summary, flip_frames_str = _build_pose_summary(req.poseData)
+    pose_summary, _flip_frames_str = _build_pose_summary(req.poseData)
+    skill_segments_block = _build_skill_segments_block(req.skillSegments)
     system_prompt = SYSTEM_PROMPT_TEMPLATE.format(
         pose_summary=pose_summary,
-        flip_frames=flip_frames_str,
+        skill_segments_block=skill_segments_block,
     )
-    user_text = _build_user_text(req.poseData, len(req.frames))
+    user_text = _build_user_text(req.poseData, req.skillSegments, len(req.frames))
 
     # Build image attachments
     image_contents = [ImageContent(image_base64=_strip_data_url(f)) for f in req.frames]
 
-    chat = LlmChat(
-        api_key=api_key,
-        session_id=f"gymnastics-{uuid.uuid4()}",
-        system_message=system_prompt,
-    ).with_model("openai", "gpt-4o")
+    chat = (
+        LlmChat(
+            api_key=api_key,
+            session_id=f"gymnastics-{uuid.uuid4()}",
+            system_message=system_prompt,
+        )
+        .with_model("openai", "gpt-4o")
+        .with_params(response_format={"type": "json_object"}, temperature=0.2)
+    )
 
     user_message = UserMessage(text=user_text, file_contents=image_contents)
 
@@ -255,6 +350,7 @@ async def detect_gymnastics(req: DetectRequest) -> EnhancedVerdict:
                 frameIndices=list(t.get("frameIndices", []) or []),
                 trickType=str(t.get("trickType", "unknown")),
                 rotationDegrees=t.get("rotationDegrees"),
+                twistDegrees=t.get("twistDegrees"),
                 difficulty=t.get("difficulty"),
             )
         )

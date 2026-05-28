@@ -75,8 +75,8 @@ export async function extractFramesWithMotion(
       ));
       const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
 
-      // First pass: sample more frames to detect motion
-      const samplingCount = targetFrameCount * 2; // Sample 2x frames
+      // First pass: sample many frames at fine resolution to find the action burst
+      const samplingCount = Math.min(96, Math.max(48, Math.round(duration * 12))); // ~12 fps cap
       const allFrames: FrameInfo[] = [];
       let previousImageData: ImageData | null = null;
 
@@ -114,30 +114,57 @@ export async function extractFramesWithMotion(
         });
       }
 
-      // Second pass: select key frames based on motion
-      // Sort by motion score and select top frames + evenly distributed frames
-      const sortedByMotion = [...allFrames].sort(
-        (a, b) => b.motionScore - a.motionScore
+      // Identify the highest-motion BURST (contiguous window) and densely sample it.
+      // A skill (flip) is a contiguous burst of motion. We want dense coverage of that
+      // burst plus some context before/after for takeoff/landing.
+      const motionScores = allFrames.map((f) => f.motionScore);
+      const maxMotion = Math.max(...motionScores);
+      const meanMotion =
+        motionScores.reduce((a, b) => a + b, 0) / motionScores.length;
+      // Threshold = mean + 30% of (max - mean): catches the burst
+      const burstThreshold = meanMotion + (maxMotion - meanMotion) * 0.3;
+
+      // Mark frames in the burst (extend by 2 frames each side for context)
+      const inBurst: boolean[] = motionScores.map((m) => m >= burstThreshold);
+      for (let i = 0; i < inBurst.length; i++) {
+        if (inBurst[i]) {
+          for (let j = Math.max(0, i - 2); j <= Math.min(inBurst.length - 1, i + 2); j++) {
+            allFrames[j].isKeyFrame = true;
+          }
+        }
+      }
+
+      const burstFrames = allFrames.filter((f) => f.isKeyFrame);
+      const otherFrames = allFrames.filter((f) => !f.isKeyFrame);
+
+      // Allocate ~70% of budget to the burst (high-motion = flip happens here),
+      // 30% evenly across the rest for context.
+      const burstBudget = Math.min(
+        burstFrames.length,
+        Math.floor(targetFrameCount * 0.7)
       );
+      const contextBudget = targetFrameCount - burstBudget;
 
-      const keyFrameCount = Math.floor(targetFrameCount * 0.6); // 60% high-motion frames
-      const evenFrameCount = targetFrameCount - keyFrameCount; // 40% evenly distributed
+      // Densely sample burst (evenly across burst frames if too many)
+      const burstStep = Math.max(1, Math.floor(burstFrames.length / burstBudget));
+      const selectedBurst: FrameInfo[] = [];
+      for (let i = 0; i < burstFrames.length && selectedBurst.length < burstBudget; i += burstStep) {
+        selectedBurst.push(burstFrames[i]);
+      }
 
-      // Select top motion frames
-      const highMotionFrames = sortedByMotion.slice(0, keyFrameCount);
-      highMotionFrames.forEach((f) => (f.isKeyFrame = true));
-
-      // Select evenly distributed frames from remaining
-      const remainingFrames = allFrames.filter((f) => !f.isKeyFrame);
-      const step = Math.max(1, Math.floor(remainingFrames.length / evenFrameCount));
-      const evenFrames: FrameInfo[] = [];
-
-      for (let i = 0; i < evenFrameCount && i * step < remainingFrames.length; i++) {
-        evenFrames.push(remainingFrames[i * step]);
+      // Evenly distribute context frames
+      const contextStep = Math.max(1, Math.floor(otherFrames.length / Math.max(1, contextBudget)));
+      const selectedContext: FrameInfo[] = [];
+      for (
+        let i = 0;
+        i < otherFrames.length && selectedContext.length < contextBudget;
+        i += contextStep
+      ) {
+        selectedContext.push(otherFrames[i]);
       }
 
       // Combine and sort by timestamp
-      const selectedFrames = [...highMotionFrames, ...evenFrames].sort(
+      const selectedFrames = [...selectedBurst, ...selectedContext].sort(
         (a, b) => a.timestamp - b.timestamp
       );
 

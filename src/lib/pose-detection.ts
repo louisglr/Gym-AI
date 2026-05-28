@@ -10,7 +10,11 @@ export interface PoseData {
 
 export interface FlipAnalysis {
   isInverted: boolean;
-  bodyAngle: number; // degrees from vertical
+  bodyAngle: number; // degrees from vertical, 0..180
+  signedBodyAngle: number; // -180..180, signed for rotation tracking
+  shoulderWidth: number; // visual shoulder distance (normalized) - low = twisted side-on
+  feetAboveHips: boolean;
+  feetAboveShoulders: boolean;
   rotationSpeed: number; // degrees per frame
   confidence: number;
   phase: "takeoff" | "rotation" | "landing" | "none";
@@ -77,6 +81,10 @@ export function analyzeFlip(
     return {
       isInverted: false,
       bodyAngle: 0,
+      signedBodyAngle: 0,
+      shoulderWidth: 0,
+      feetAboveHips: false,
+      feetAboveShoulders: false,
       rotationSpeed: 0,
       confidence: 0,
       phase: "none",
@@ -110,46 +118,51 @@ export function analyzeFlip(
     y: (leftAnkle.y + rightAnkle.y) / 2,
   };
 
-  // Calculate body angle (0 = vertical upright, 90 = horizontal, 180 = inverted)
-  const torsoVector = {
-    x: hipCenter.x - shoulderCenter.x,
-    y: hipCenter.y - shoulderCenter.y,
-  };
+  // Signed body angle: angle of shoulder->hip vector measured from "down" axis (+Y in image coords)
+  // Range: -180..180. 0 = upright (head up), ±180 = fully inverted.
+  // atan2(x, y) gives angle where 0 = pointing down, +π/2 = pointing right, etc.
+  const dx = hipCenter.x - shoulderCenter.x;
+  const dy = hipCenter.y - shoulderCenter.y;
+  const signedBodyAngle = Math.atan2(dx, dy) * (180 / Math.PI); // -180..180
+  const bodyAngle = Math.abs(signedBodyAngle); // 0..180
 
-  const bodyAngle = Math.abs(Math.atan2(torsoVector.x, torsoVector.y) * (180 / Math.PI));
+  // Visual shoulder width — useful for twist detection.
+  // When the body twists ~90° about its long axis, the shoulder line appears short in 2D.
+  const shoulderWidth = Math.hypot(
+    rightShoulder.x - leftShoulder.x,
+    rightShoulder.y - leftShoulder.y
+  );
 
   // Check if inverted (head below hips or extreme angle)
   const isInverted = nose.y > hipCenter.y || bodyAngle > 135;
 
-  // Check if feet are above shoulders (airborne with rotation)
+  // Airborne indicators
+  const feetAboveHips = ankleCenter.y < hipCenter.y;
   const feetAboveShoulders = ankleCenter.y < shoulderCenter.y;
 
-  // Calculate rotation speed if we have previous frame
+  // Calculate rotation speed if we have previous frame (uses signed angle, handles wrap-around)
   let rotationSpeed = 0;
   if (previousPose && previousPose.landmarks && previousPose.landmarks.length >= 33) {
     const prevLandmarks = previousPose.landmarks;
-    const prevLeftShoulder = prevLandmarks[11];
-    const prevRightShoulder = prevLandmarks[12];
-    const prevLeftHip = prevLandmarks[23];
-    const prevRightHip = prevLandmarks[24];
+    const pls = prevLandmarks[11];
+    const prs = prevLandmarks[12];
+    const plh = prevLandmarks[23];
+    const prh = prevLandmarks[24];
 
-    const prevShoulderCenter = {
-      x: (prevLeftShoulder.x + prevRightShoulder.x) / 2,
-      y: (prevLeftShoulder.y + prevRightShoulder.y) / 2,
-    };
+    const prevShoulderCenter = { x: (pls.x + prs.x) / 2, y: (pls.y + prs.y) / 2 };
+    const prevHipCenter = { x: (plh.x + prh.x) / 2, y: (plh.y + prh.y) / 2 };
+    const prevSigned =
+      Math.atan2(
+        prevHipCenter.x - prevShoulderCenter.x,
+        prevHipCenter.y - prevShoulderCenter.y
+      ) *
+      (180 / Math.PI);
 
-    const prevHipCenter = {
-      x: (prevLeftHip.x + prevRightHip.x) / 2,
-      y: (prevLeftHip.y + prevRightHip.y) / 2,
-    };
-
-    const prevTorsoVector = {
-      x: prevHipCenter.x - prevShoulderCenter.x,
-      y: prevHipCenter.y - prevShoulderCenter.y,
-    };
-
-    const prevBodyAngle = Math.abs(Math.atan2(prevTorsoVector.x, prevTorsoVector.y) * (180 / Math.PI));
-    rotationSpeed = Math.abs(bodyAngle - prevBodyAngle);
+    // Shortest signed delta in -180..180
+    let delta = signedBodyAngle - prevSigned;
+    if (delta > 180) delta -= 360;
+    if (delta < -180) delta += 360;
+    rotationSpeed = Math.abs(delta);
   }
 
   // Determine flip phase
@@ -165,11 +178,18 @@ export function analyzeFlip(
   } else if (bodyAngle > 30 && rotationSpeed > 5) {
     phase = "landing";
     confidence = 0.6;
+  } else if (feetAboveHips && bodyAngle > 25) {
+    phase = "takeoff";
+    confidence = 0.55;
   }
 
   return {
     isInverted,
     bodyAngle,
+    signedBodyAngle,
+    shoulderWidth,
+    feetAboveHips,
+    feetAboveShoulders,
     rotationSpeed,
     confidence,
     phase,

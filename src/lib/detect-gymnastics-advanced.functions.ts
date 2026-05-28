@@ -23,6 +23,7 @@ export type TrickDetection = {
   frameIndices: number[];
   trickType: string;
   rotationDegrees?: number;
+  twistDegrees?: number;
   difficulty?: string;
 };
 
