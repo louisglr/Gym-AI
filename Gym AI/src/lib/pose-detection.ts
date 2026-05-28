@@ -15,6 +15,8 @@ export interface FlipAnalysis {
   shoulderWidth: number; // visual shoulder distance (normalized) - low = twisted side-on
   feetAboveHips: boolean;
   feetAboveShoulders: boolean;
+  handsNearGround: boolean; // wrists near floor level — strong cue for handspring/cartwheel
+  handsBelowHips: boolean; // wrists clearly below hips (inverted hand support)
   rotationSpeed: number; // degrees per frame
   confidence: number;
   phase: "takeoff" | "rotation" | "landing" | "none";
@@ -85,6 +87,8 @@ export function analyzeFlip(
       shoulderWidth: 0,
       feetAboveHips: false,
       feetAboveShoulders: false,
+      handsNearGround: false,
+      handsBelowHips: false,
       rotationSpeed: 0,
       confidence: 0,
       phase: "none",
@@ -97,6 +101,8 @@ export function analyzeFlip(
   const nose = landmarks[0];
   const leftShoulder = landmarks[11];
   const rightShoulder = landmarks[12];
+  const leftWrist = landmarks[15];
+  const rightWrist = landmarks[16];
   const leftHip = landmarks[23];
   const rightHip = landmarks[24];
   const leftAnkle = landmarks[27];
@@ -139,6 +145,15 @@ export function analyzeFlip(
   // Airborne indicators
   const feetAboveHips = ankleCenter.y < hipCenter.y;
   const feetAboveShoulders = ankleCenter.y < shoulderCenter.y;
+
+  // Hand-contact heuristics (crucial for distinguishing handspring/cartwheel/round-off
+  // from non-hand-supported flips). MediaPipe y is normalized 0..1, larger = further down.
+  const wristY = (leftWrist.y + rightWrist.y) / 2;
+  const ankleY = (leftAnkle.y + rightAnkle.y) / 2;
+  // hands "near ground" = wrists within 10% normalized-y of the lowest body point (ankles or hips)
+  const groundY = Math.max(ankleY, hipCenter.y);
+  const handsNearGround = wristY > groundY - 0.08;
+  const handsBelowHips = wristY > hipCenter.y + 0.05;
 
   // Calculate rotation speed if we have previous frame (uses signed angle, handles wrap-around)
   let rotationSpeed = 0;
@@ -190,6 +205,8 @@ export function analyzeFlip(
     shoulderWidth,
     feetAboveHips,
     feetAboveShoulders,
+    handsNearGround,
+    handsBelowHips,
     rotationSpeed,
     confidence,
     phase,
