@@ -10,6 +10,8 @@ from typing import List, Dict, Any
 import uuid
 from datetime import datetime, timezone
 
+from gymnastics import router as gymnastics_router
+
 
 ROOT_DIR: Path = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -68,6 +70,7 @@ async def get_status_checks() -> List[Dict[str, Any]]:
 
 # Include the router in the main app
 app.include_router(api_router)
+app.include_router(gymnastics_router, prefix="/api")
 
 app.add_middleware(
     CORSMiddleware,

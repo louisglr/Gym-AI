@@ -1,5 +1,4 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { useServerFn } from "@tanstack/react-start";
 import { useRef, useState, useEffect } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -20,7 +19,6 @@ import {
   Sparkles,
   RotateCcw,
 } from "lucide-react";
-import { detectGymnasticsAdvanced } from "@/lib/detect-gymnastics-advanced.functions";
 import type { EnhancedVerdict } from "@/lib/detect-gymnastics-advanced.functions";
 import {
   initializePoseDetection,
@@ -55,7 +53,6 @@ interface FrameWithPose extends FrameInfo {
 }
 
 function Index() {
-  const detect = useServerFn(detectGymnasticsAdvanced);
   const [url, setUrl] = useState("");
   const [loading, setLoading] = useState(false);
   const [stage, setStage] = useState<string>("");
@@ -172,12 +169,27 @@ function Index() {
         timestamp: f.timestamp,
       }));
 
-      const result = await detect({
-        data: {
+      const response = await fetch("/api/detect-gymnastics", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
           frames: framesWithPose.map((f) => f.dataUrl),
           poseData,
-        },
+        }),
       });
+
+      if (!response.ok) {
+        let errMsg = `Analysis failed (${response.status})`;
+        try {
+          const errData = await response.json();
+          if (errData?.detail) errMsg = errData.detail;
+        } catch {
+          // ignore
+        }
+        throw new Error(errMsg);
+      }
+
+      const result: EnhancedVerdict = await response.json();
 
       setProgress(100);
       setVerdict(result);
