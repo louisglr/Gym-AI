@@ -61,8 +61,8 @@
     "zod": "3.24.4"
   },
   "scripts": {
-    "start": "craco start",
-    "build": "craco build",
+    "start": "cd /app && yarn dev --host 0.0.0.0 --port 3000",
+    "build": "cd /app && yarn build",
     "test": "craco test"
   },
   "browserslist": {
